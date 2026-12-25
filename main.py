@@ -658,7 +658,11 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
         await message.answer(t(lang, "banned_id"))
         return
 
-    player_name, not_found = await donatix.lookup_player(data["prod_id"], val)
+    player_name, not_found, other_region = await donatix.lookup_player(data["prod_id"], val)
+    if other_region:
+        kb = back_kb(f"game:{data['game_id']}", lang)
+        await message.answer(wrong_region_text(data.get("reg_name", ""), other_region, lang), reply_markup=kb)
+        return
     if not_found:
         await message.answer("❌ Игрок с таким ID не найден. Проверьте ID и отправьте ещё раз:" if lang == "ru" else "❌ Бозингар бо ин ID ёфт нашуд. ID-ро санҷед ва аз нав фиристед:")
         return
@@ -666,6 +670,15 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
     await state.update_data(player_id=val, qty=1, player_name=player_name)
     await state.set_state(None)
     await render_order_confirm(message, state, user)
+
+def wrong_region_text(selected: str, actual: str, lang: str) -> str:
+    """actual — слово из donatix.FF_REGIONS."""
+    name = {"СНГ": "СНГ", "Индонез": "Индонезия", "Бразил": "Бразилия"}[actual]
+    if lang == "tj":
+        chosen = f" дар минтақаи {selected}" if selected else " дар минтақаи интихобшуда"
+        return f"❌ Ин ID{chosen} нест. Ин аккаунти минтақаи {name} аст. Минтақаи дурустро интихоб кунед ё ID-и дигар фиристед."
+    chosen = f" в регионе {selected}" if selected else " в выбранном регионе"
+    return f"❌ Этот ID не{chosen}. Это аккаунт региона {name}. Выберите правильный регион или отправьте другой ID."
 
 async def calc_order_total(user: dict, data: dict) -> float:
     base = float(data["unit_price"]) * int(data["qty"])
@@ -777,7 +790,29 @@ async def cb_pay_balance(call: CallbackQuery, state: FSMContext):
     await db.execute("DELETE FROM promo_pending WHERE user_id=?", (user["user_id"],))
     await state.clear()
     await show_screen(call, t(lang, "order_paid_bal", num=num), back_kb("go:main", lang))
-    await notify_admin_new_order(oid)
+    await dispatch_balance_order(oid)
+
+async def dispatch_balance_order(oid: int):
+    """Оплата с баланса уже получена: привязанный товар уходит поставщику сразу, остальное — на подтверждение админу."""
+    o = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not donatix.get_key() or not await donatix.get_mapping(o["product_id"]):
+        await notify_admin_new_order(oid)
+        return
+    if not await db.claim_order(oid, "pending", "processing"):
+        return
+    cur = await db.get_setting("currency", "₽")
+    reg = f" ({o['region_name']})" if o["region_name"] else ""
+    uname = f"@{o['username']}" if o["username"] else "без юзернейма"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🤖 <b>Авто-заказ {o['order_num']}</b> (оплата с баланса)\n🎮 {o['game_name']}{reg}: <b>{o['product_name']}</b> ({o['qty']} шт.)\n"
+            f"🆔 <code>{html.escape(o['player_id'])}</code>\n💰 {o['amount']} {cur}\n👤 {uname} (<code>{o['user_id']}</code>)",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+    await process_supplier_order(o, notify_wait=False)
 
 @router.callback_query(F.data.startswith("pay:bank:"))
 async def cb_pay_bank(call: CallbackQuery, state: FSMContext):
@@ -2888,7 +2923,10 @@ def build_child_router(bot_id: int) -> Router:
         if data["c_id_type"] == "id_nick" and (len(val.split()) < 2 or not val.split()[0].isdigit() or set(val) & set("<>&")):
             await message.answer("🆔 Отправьте ID и ник через пробел, например: 12345678 MyNick")
             return
-        player_name, not_found = await donatix.lookup_player(data["c_prod_id"], val)
+        player_name, not_found, other_region = await donatix.lookup_player(data["c_prod_id"], val)
+        if other_region:
+            await message.answer(wrong_region_text("", other_region, "ru"))
+            return
         if not_found:
             await message.answer("❌ Игрок с таким ID не найден. Проверьте ID и отправьте ещё раз:")
             return

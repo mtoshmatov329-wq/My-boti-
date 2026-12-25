@@ -120,35 +120,75 @@ def _category(shop: dict) -> str:
     return ""
 
 
-async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool]:
-    """Ник игрока по ID. Возвращает (ник или "", точно ли такого игрока нет).
-    Ошибки и отсутствие ключа не мешают продаже."""
-    values = player_id.split()
-    if not get_key() or not values or values[0].startswith("@"):
-        return "", False
-    mapping = await get_mapping(product_id)
-    dx_id = mapping["dx_id"] if mapping else ""
-    if not dx_id:
-        shop = await _shop_product(product_id)
-        category = _category(shop) if shop else ""
-        if not category:
-            return "", False
-        if category not in _check_cache:
-            _, data = await api("GET", "/products", params={"category_id": category, "limit": 1})
-            if not data.get("items"):
-                return "", False
-            _check_cache[category] = data["items"][0]["product_id"]
-        dx_id = _check_cache[category]
+# Регионы Free Fire: (слово в названии региона, категория Donatix, коды региона в ответе проверки)
+FF_REGIONS = (
+    ("СНГ", "free_fire_cis", {"CIS", "RU"}),
+    ("Индонез", "free_fire_id", {"ID"}),
+    ("Бразил", "free_fire_br", {"BR"}),
+)
+NOT_FOUND_CODES = {"player_not_found", "account_not_found"}
+
+
+async def _check_product(category: str) -> str:
+    """Любой товар категории: по нему Donatix проверяет ID."""
+    if category not in _check_cache:
+        _, data = await api("GET", "/products", params={"category_id": category, "limit": 1})
+        if not data.get("items"):
+            return ""
+        _check_cache[category] = data["items"][0]["product_id"]
+    return _check_cache[category]
+
+
+async def _check_account(dx_id: str, values: list[str]) -> tuple[bool | None, str, str]:
+    """(есть ли игрок, ник, код региона). None значит «проверить не получилось»."""
     fields = {"player_id": values[0]}
     if len(values) > 1:
         fields["server_id"] = fields["server"] = values[1]
     _, data = await api("POST", "/accounts/check", json={"product_id": dx_id, "fields": fields})
+    if data.get("code") in NOT_FOUND_CODES:
+        return False, "", ""
     if not data.get("ok") or not data.get("supported"):
-        return "", False
+        return None, "", ""
+    region = str(data.get("region") or "").upper()
     if data.get("valid"):
-        return str(data.get("player_name") or ""), False
-    # valid = None значит «проверка сейчас недоступна» — тогда продажу не блокируем.
-    return "", data.get("valid") is False
+        return True, str(data.get("player_name") or ""), region
+    # valid = None значит «проверка сейчас недоступна».
+    return (False if data.get("valid") is False else None), "", region
+
+
+async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool, str]:
+    """Проверка ID. Возвращает (ник или "", точно ли такого игрока нет, его настоящий регион, если выбран чужой).
+    Ошибки и отсутствие ключа не мешают продаже."""
+    values = player_id.split()
+    if not get_key() or not values or values[0].startswith("@"):
+        return "", False, ""
+    shop = await _shop_product(product_id)
+    mapping = await get_mapping(product_id)
+    dx_id = mapping["dx_id"] if mapping else ""
+    if not dx_id and shop:
+        category = _category(shop)
+        if not category and not shop["region"]:  # новые игры ищем по названию
+            _, data = await api("GET", "/categories")
+            category = _game_category(shop, [c for c in data.get("items") or [] if c.get("kind") == "topup"])
+        dx_id = await _check_product(category) if category else ""
+    if not dx_id:
+        return "", False, ""
+    found, name, region = await _check_account(dx_id, values)
+
+    selected = None
+    if shop and shop["code"] == "ff":
+        selected = next((r for r in FF_REGIONS if r[0] in shop["region"]), None)
+    if selected:
+        if found:
+            other = next((r[0] for r in FF_REGIONS if region in r[2]), "")
+            if other and other != selected[0]:
+                return "", False, other
+        elif found is False:
+            for word, category, _codes in FF_REGIONS:
+                other_id = await _check_product(category) if word != selected[0] else ""
+                if other_id and (await _check_account(other_id, values))[0]:
+                    return "", False, word
+    return name, found is False, ""
 
 
 # Слова из названий товаров, означающие одно и то же
