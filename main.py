@@ -18,6 +18,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    Update,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -56,6 +57,7 @@ def mk_btn(text: str, callback_data: str | None = None, url: str | None = None, 
         kwargs["switch_inline_query"] = switch_inline_query
     group = button_styles.group_of(text, callback_data, url, switch_inline_query is not None)
     style = button_styles.overrides.get(group, style)
+    style = button_styles.single.get(button_styles.single_key(text, callback_data), style)
     if style in ("primary", "success", "danger"):
         kwargs["style"] = style
     try:
@@ -102,6 +104,7 @@ class AdminStates(StatesGroup):
     set_ref_bonus = State()
     set_min_dep = State()
     set_dx_low = State()
+    set_dx_key = State()
     set_sleep_time = State()
     set_link_val = State()
     ban_game_id = State()
@@ -216,7 +219,7 @@ async def is_admin_or_mod(user_id: int) -> str:
 MOD_CALLBACKS = ("adm:main", "adm:stats", "adm:tickets", "adm:find_ord", "tck:", "ord_")
 ADMIN_CALLBACKS = (
     "adm:", "usr:", "ud_", "lnk:", "mod:", "admcbot:", "cb_tog:", "cb_del:", "admbtn:", "btnedit:",
-    "btncol:", "admsec:", "secedit:", "admg", "admr:", "admp", "admbnk", "bnk", "prm", "mail:",
+    "btncol:", "paint:", "admsec:", "secedit:", "admg", "admr:", "admp", "admbnk", "bnk", "prm", "mail:",
 )
 
 @router.callback_query.outer_middleware()
@@ -232,6 +235,63 @@ async def guard_admin_callbacks(handler, call: CallbackQuery, data: dict):
         await call.answer("⛔️ Нет доступа", show_alert=True)
         return None
     return await handler(call, data)
+
+painting: dict[int, CallbackQuery | None] = {}  # админ в режиме покраски -> последняя нажатая кнопка
+
+async def set_single_color(key: str, col: str):
+    value = "" if col == "none" else col
+    if key.startswith("menu:"):  # главное меню хранит цвет в своей таблице
+        await db.execute("UPDATE buttons SET color=? WHERE btn_key=?", (value, key.split(":", 1)[1]))
+        return
+    await db.set_setting(f"btnone:{key}", value)
+    button_styles.single[key] = value
+
+@router.callback_query.outer_middleware()
+async def paint_mode(handler, call: CallbackQuery, data: dict):
+    uid = call.from_user.id
+    cd = call.data or ""
+    if uid != ADMIN_ID or uid not in painting or cd.startswith("paint:") or data.get("paint_pass"):
+        return await handler(call, data)
+    painting[uid] = call
+    markup = call.message.reply_markup
+    text = next((b.text for row in (markup.inline_keyboard if markup else []) for b in row if b.callback_data == cd), cd)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [mk_btn(text="🟦 Синий", callback_data="paint:set:primary", style="primary"), mk_btn(text="🟩 Зелёный", callback_data="paint:set:success", style="success")],
+            [mk_btn(text="🟥 Красный", callback_data="paint:set:danger", style="danger"), mk_btn(text="⬜️ Стандартный", callback_data="paint:set:none")],
+            [mk_btn(text="➡️ Открыть эту кнопку", callback_data="paint:open")],
+            [mk_btn(text="⏹ Выйти из покраски", callback_data="paint:off")],
+        ]
+    )
+    await call.answer()
+    await bot.send_message(uid, f"🎨 Кнопка «{html.escape(text)}». Выберите цвет:", reply_markup=kb)
+
+@router.callback_query(F.data.startswith("paint:"))
+async def cb_paint(call: CallbackQuery, state: FSMContext):
+    uid = call.from_user.id
+    if uid != ADMIN_ID:
+        return
+    act = call.data.split(":")[1]
+    if act == "on":
+        painting[uid] = None
+        await call.answer("Режим покраски включён. Нажмите любую кнопку бота, и я спрошу цвет. Выход: /start", show_alert=True)
+        return
+    target = painting.get(uid)
+    if act == "off":
+        painting.pop(uid, None)
+        await call.message.delete()
+        await call.answer("Покраска выключена")
+        return
+    if target is None:
+        await call.answer("Сначала нажмите кнопку, которую хотите покрасить", show_alert=True)
+        return
+    if act == "set":
+        text = next((b.text for row in target.message.reply_markup.inline_keyboard for b in row if b.callback_data == target.data), "") if target.message.reply_markup else ""
+        await set_single_color(button_styles.single_key(text, target.data), call.data.split(":")[2])
+        await call.answer("✅ Сохранено. Цвет виден при следующем открытии раздела.", show_alert=True)
+        return
+    await call.message.delete()
+    await dp.feed_update(bot, Update(update_id=0, callback_query=target), paint_pass=True)
 
 async def check_op(user_id: int) -> bool:
     if user_id == ADMIN_ID:
@@ -346,6 +406,7 @@ async def pre_check(event: Message | CallbackQuery) -> tuple[bool, dict | None]:
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     uid = message.from_user.id
+    painting.pop(uid, None)
     args = message.text.split()
     ref_id = int(args[1]) if (len(args) > 1 and args[1].isdigit()) else 0
 
@@ -1276,6 +1337,36 @@ async def job_check_supplier():
         except Exception as e:
             logging.error(f"Donatix order {o['id']}: {e}")
 
+@router.callback_query(F.data == "adm:dxkey")
+async def cb_adm_dxkey(call: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminStates.set_dx_key)
+    status = "подключён" if donatix.get_key() else "не введён"
+    await show_screen(call, f"🔑 Ключ Donatix сейчас: <b>{status}</b>.\nОтправьте ключ с donatix.tj одним сообщением. Я проверю его и сразу удалю сообщение из чата.", back_kb("adm:main"))
+
+@router.message(AdminStates.set_dx_key, F.from_user.id == ADMIN_ID)
+async def msg_dx_key(message: Message, state: FSMContext):
+    key = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not key or not key.isascii() or " " in key or key.startswith("/"):
+        await message.answer("❌ Это не похоже на ключ. Отправьте ключ одним сообщением.", reply_markup=back_kb("adm:main"))
+        return
+    _, data = await donatix.api("GET", "/balance", headers={"X-API-Key": key})
+    if not data.get("ok"):
+        await message.answer(f"❌ Donatix не принял ключ: {html.escape(str(data.get('error')))}", reply_markup=back_kb("adm:main"))
+        return
+    donatix.save_key(key)
+    await state.clear()
+    done, skipped = await donatix.auto_map()
+    text = f"✅ Ключ принят. Баланс Donatix: {data.get('balance')} USD."
+    if done:
+        text += "\n\nАвтовыдача включена:\n" + "\n".join(done)
+    if skipped:
+        text += "\n\nВыдаются вручную (привязать: /dxset):\n" + "\n".join(skipped)
+    await message.answer(html.escape(text)[:4000], reply_markup=back_kb("adm:main"))
+
 async def job_check_dx_balance():
     """Одно сообщение админу, когда баланс Donatix опустился до порога; снова — после пополнения и нового падения."""
     if not donatix.get_key():
@@ -1422,7 +1513,11 @@ async def cb_ord_ok(call: CallbackQuery):
         await call.message.edit_caption(caption=new_text, reply_markup=pub_kb, parse_mode=ParseMode.HTML)
     else:
         await call.message.edit_text(text=new_text, reply_markup=pub_kb, parse_mode=ParseMode.HTML)
-    await call.answer("Заказ подтверждён!")
+    if o["order_type"] == "product":
+        reason = "ключ Donatix не введён" if not donatix.get_key() else "товар не привязан к Donatix"
+        await call.answer(f"⚠️ Поставщику НЕ отправлено: {reason}. Выдайте товар вручную.", show_alert=True)
+    else:
+        await call.answer("Заказ подтверждён!")
 
 @router.callback_query(F.data.startswith("ord_pub:"))
 async def cb_ord_pub(call: CallbackQuery):
@@ -1522,6 +1617,8 @@ async def cb_adm_main(call: CallbackQuery, state: FSMContext):
         [mk_btn(text="🎟 Промокоды", callback_data="adm:promos"), mk_btn(text="📢 Рассылка / ЛС", callback_data="adm:mail")],
         [mk_btn(text="👥 Пользователи / Баланс", callback_data="adm:users"), mk_btn(text="🤖 Боты пользователей", callback_data="adm:cbots")],
         [mk_btn(text="🔗 Ссылки и ОП", callback_data="adm:links"), mk_btn(text="⚙️ Режимы и лимиты", callback_data="adm:modes")],
+        [mk_btn(text="🎨 Покрасить любую кнопку", callback_data="paint:on", style="success")],
+        [mk_btn(text="🔑 Ключ Donatix", callback_data="adm:dxkey", style="primary")],
         [mk_btn(text="💾 Скачать базу", callback_data="adm:backup")],
         [mk_btn(text="⬅️ В главное меню", callback_data="go:main")],
     ]
@@ -1689,6 +1786,9 @@ COLOR_NAMES = {"primary": "🟦 Синий", "success": "🟩 Зелёный", "
 
 async def load_button_styles():
     button_styles.overrides.clear()
+    button_styles.single.clear()
+    for r in await db.fetchall("SELECT key, value FROM settings WHERE key LIKE 'btnone:%'"):
+        button_styles.single[r["key"].split(":", 1)[1]] = r["value"]
     for r in await db.fetchall("SELECT key, value FROM settings WHERE key LIKE 'btnstyle:%'"):
         button_styles.overrides[r["key"].split(":", 1)[1]] = r["value"]
 
@@ -1772,8 +1872,7 @@ async def cb_btn_edit_act(call: CallbackQuery, state: FSMContext):
         return
     if act == "tog":
         await db.execute("UPDATE buttons SET is_active=? WHERE id=?", (0 if b["is_active"] else 1, bid))
-        call.data = f"admbtn:{bid}"
-        await cb_adm_btn_detail(call)
+        await cb_adm_btn_detail(call.model_copy(update={"data": f"admbtn:{bid}"}))
     elif act == "name":
         await state.update_data(edit_bid=bid)
         await state.set_state(AdminStates.edit_btn_name_ru)
@@ -1793,8 +1892,7 @@ async def cb_btn_set_color(call: CallbackQuery):
     _, bid, col = call.data.split(":")
     bid = int(bid)
     await db.execute("UPDATE buttons SET color=? WHERE id=?", ("" if col == "none" else col, bid))
-    call.data = f"admbtn:{bid}"
-    await cb_adm_btn_detail(call)
+    await cb_adm_btn_detail(call.model_copy(update={"data": f"admbtn:{bid}"}))
 
 @router.message(AdminStates.edit_btn_name_ru)
 async def msg_btn_name_ru(message: Message, state: FSMContext):
@@ -1851,8 +1949,7 @@ async def cb_sec_edit(call: CallbackQuery, state: FSMContext):
     if act == "clear":
         await db.execute("DELETE FROM sections WHERE sec_key=?", (key,))
         await call.answer("✅ Оформление очищено!", show_alert=True)
-        call.data = f"admsec:{key}"
-        await cb_adm_sec_item(call, state)
+        await cb_adm_sec_item(call.model_copy(update={"data": f"admsec:{key}"}), state)
     elif act == "photo":
         await state.set_state(AdminStates.edit_sec_photo)
         await show_screen(call, "📸 Отправьте фото для этого раздела:", back_kb(f"admsec:{key}"))
@@ -1983,8 +2080,7 @@ async def cb_admg_tog(call: CallbackQuery):
     gid = int(call.data.split(":")[1])
     g = await db.fetchone("SELECT * FROM games WHERE id=?", (gid,))
     await db.execute("UPDATE games SET is_active=? WHERE id=?", (0 if g["is_active"] else 1, gid))
-    call.data = f"admg:{gid}"
-    await cb_adm_game_detail(call)
+    await cb_adm_game_detail(call.model_copy(update={"data": f"admg:{gid}"}))
 
 @router.callback_query(F.data.startswith("admp_add:"))
 async def cb_admp_add(call: CallbackQuery, state: FSMContext):
@@ -2062,8 +2158,7 @@ async def cb_admp_del(call: CallbackQuery):
     if not p:
         return
     await db.execute("DELETE FROM products WHERE id=?", (pid,))
-    call.data = f"admg:{p['game_id']}"
-    await cb_adm_game_detail(call)
+    await cb_adm_game_detail(call.model_copy(update={"data": f"admg:{p['game_id']}"}))
 
 @router.callback_query(F.data == "adm:banks")
 async def cb_adm_banks(call: CallbackQuery):
@@ -2114,19 +2209,37 @@ async def cb_admbnk_detail(call: CallbackQuery):
         inline_keyboard=[
             [mk_btn(text="✏️ Изменить номер / получателя", callback_data=f"bnked:{bid}", style="primary")],
             [mk_btn(text=st_txt, callback_data=f"bnktog:{bid}")],
+            [mk_btn(text="🎨 Цвет кнопки банка", callback_data=f"bnkcol:{bid}:show")],
             [mk_btn(text="🗑 Удалить", callback_data=f"bnkdel:{bid}", style="danger")],
             [mk_btn(text="⬅️ Назад", callback_data="adm:banks")],
         ]
     )
     await show_screen(call, txt, kb)
 
+@router.callback_query(F.data.startswith("bnkcol:"))
+async def cb_bnk_color(call: CallbackQuery):
+    _, bid, col = call.data.split(":")
+    if col != "show":
+        await set_single_color(f"pay:bank:{bid}", col)
+        await call.answer("✅ Цвет сохранён")
+        await cb_admbnk_detail(call.model_copy(update={"data": f"admbnk:{bid}"}))
+        return
+    cb = f"bnkcol:{bid}:"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [mk_btn(text="🟦 Синий", callback_data=cb + "primary", style="primary"), mk_btn(text="🟩 Зелёный", callback_data=cb + "success", style="success")],
+            [mk_btn(text="🟥 Красный", callback_data=cb + "danger", style="danger"), mk_btn(text="⬜️ Стандартный", callback_data=cb + "none")],
+            [mk_btn(text="⬅️ Назад", callback_data=f"admbnk:{bid}")],
+        ]
+    )
+    await show_screen(call, "🎨 Выберите цвет кнопки этого банка:", kb)
+
 @router.callback_query(F.data.startswith("bnktog:"))
 async def cb_bnk_tog(call: CallbackQuery):
     bid = int(call.data.split(":")[1])
     b = await db.fetchone("SELECT * FROM banks WHERE id=?", (bid,))
     await db.execute("UPDATE banks SET is_active=? WHERE id=?", (0 if b["is_active"] else 1, bid))
-    call.data = f"admbnk:{bid}"
-    await cb_admbnk_detail(call)
+    await cb_admbnk_detail(call.model_copy(update={"data": f"admbnk:{bid}"}))
 
 @router.callback_query(F.data.startswith("bnkdel:"))
 async def cb_bnk_del(call: CallbackQuery):
@@ -2430,8 +2543,7 @@ async def cb_cbot_tog(call: CallbackQuery):
         await start_child_bot_instance(bid, b["token"])
     else:
         await stop_child_bot_instance(bid)
-    call.data = f"admcbot:{bid}"
-    await cb_adm_cbot_item(call)
+    await cb_adm_cbot_item(call.model_copy(update={"data": f"admcbot:{bid}"}))
 
 @router.callback_query(F.data.startswith("cb_del:"))
 async def cb_cbot_del(call: CallbackQuery):
@@ -3000,8 +3112,7 @@ def attach_child_admin_handlers(cr: Router, bot_id: int):
             ON CONFLICT(bot_id, product_id) DO UPDATE SET is_active=excluded.is_active""",
             (bot_id, pid, new_st),
         )
-        call.data = f"cap:{pid}"
-        await ca_prod_item(call)
+        await ca_prod_item(call.model_copy(update={"data": f"cap:{pid}"}))
 
     @cr.callback_query(F.data.startswith("cap_pr:"))
     async def ca_prod_pr(call: CallbackQuery, state: FSMContext):

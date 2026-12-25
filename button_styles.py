@@ -39,6 +39,19 @@ GROUPS = [
 overrides: dict[str, str] = {}
 
 
+# цвет одной конкретной кнопки: ключ из single_key -> цвет; важнее цвета группы
+single: dict[str, str] = {}
+
+
+def single_key(text: str, callback_data: str | None) -> str:
+    data = callback_data or ""
+    if data.startswith("depbank:"):  # банк один и тот же при оплате заказа и пополнении
+        data = "pay:bank:" + data.split(":")[1]
+    if data and text.startswith("⬅️"):
+        data = "back|" + data
+    return data
+
+
 def group_of(text: str, callback_data: str | None, url: str | None, share: bool) -> str:
     if text.startswith("⬅️"):
         return "back"

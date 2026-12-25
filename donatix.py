@@ -11,17 +11,32 @@ from db import db
 
 API = "https://donatix.tj/api/v1"
 KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "donatix_key.txt")
+# Ключ, введённый в админ-панели: на Railway лежит на постоянном диске.
+SAVED_KEY_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.path.dirname(KEY_FILE), "donatix_key.txt")
 # Ответы, после которых неизвестно, создан ли заказ: повторяем с тем же Idempotency-Key.
 UNCERTAIN_CODES = {"rate_limited", "temporarily_unavailable", "supplier_unavailable", "idempotency_key_reused"}
 _locks: dict[int, asyncio.Lock] = {}
 
 
 def get_key() -> str:
-    key = os.getenv("DONATIX_KEY", "").strip()
-    if not key and os.path.exists(KEY_FILE):
-        with open(KEY_FILE, encoding="utf-8-sig") as f:
-            key = f.read().strip()
-    return key
+    # Ключ из админ-панели важнее переменной и файла рядом с кодом.
+    for path in (SAVED_KEY_FILE, None, KEY_FILE):
+        if path is None:
+            key = os.getenv("DONATIX_KEY", "").strip()
+        elif os.path.exists(path):
+            with open(path, encoding="utf-8-sig") as f:
+                key = f.read().strip()
+        else:
+            key = ""
+        if key:
+            return key
+    return ""
+
+
+def save_key(key: str):
+    fd = os.open(SAVED_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(key)
 
 
 async def init_tables():
