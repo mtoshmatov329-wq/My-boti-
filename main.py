@@ -21,6 +21,7 @@ from aiogram.types import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+import button_styles
 import donatix
 from db import db
 
@@ -53,6 +54,8 @@ def mk_btn(text: str, callback_data: str | None = None, url: str | None = None, 
         kwargs["callback_data"] = callback_data
     elif switch_inline_query is not None:
         kwargs["switch_inline_query"] = switch_inline_query
+    group = button_styles.group_of(text, callback_data, url, switch_inline_query is not None)
+    style = button_styles.overrides.get(group, style)
     if style in ("primary", "success", "danger"):
         kwargs["style"] = style
     try:
@@ -98,6 +101,7 @@ class AdminStates(StatesGroup):
     set_op_channel = State()
     set_ref_bonus = State()
     set_min_dep = State()
+    set_dx_low = State()
     set_sleep_time = State()
     set_link_val = State()
     ban_game_id = State()
@@ -1272,6 +1276,34 @@ async def job_check_supplier():
         except Exception as e:
             logging.error(f"Donatix order {o['id']}: {e}")
 
+async def job_check_dx_balance():
+    """Одно сообщение админу, когда баланс Donatix опустился до порога; снова — после пополнения и нового падения."""
+    if not donatix.get_key():
+        return
+    _, data = await donatix.api("GET", "/balance")
+    try:
+        balance = float(data["balance"]) if data.get("ok") else None
+    except (KeyError, TypeError, ValueError):
+        balance = None
+    if balance is None:
+        return
+    limit = float(await db.get_setting("dx_low_balance", "5.0"))
+    if balance > limit:
+        await db.set_setting("dx_low_sent", "0")
+        return
+    if await db.get_setting("dx_low_sent", "0") == "1":
+        return
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🔔 <b>Баланс Donatix заканчивается!</b>\nОсталось: <b>{balance} USD</b> (порог {limit} USD). Пополните на donatix.tj.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        logging.error(f"Low balance notice: {e}")
+        return
+    await db.set_setting("dx_low_sent", "1")
+
 @router.message(Command("dx"), F.from_user.id == ADMIN_ID)
 async def cmd_dx(message: Message):
     rows = await db.fetchall(
@@ -1649,8 +1681,66 @@ async def cb_adm_buttons(call: CallbackQuery):
         st = "🟢" if b["is_active"] else "🔴"
         c_ic = col_names.get(b["color"], "⬜️")
         rows.append([mk_btn(text=f"{st} {c_ic} {b['name_ru']}", callback_data=f"admbtn:{b['id']}", style=b["color"])])
+    rows.append([mk_btn(text="🎨 Цвета всех остальных кнопок", callback_data="adm:sty:0", style="primary")])
     rows.append([mk_btn(text="⬅️ Назад", callback_data="adm:main")])
     await show_screen(call, "🎛 <b>Кнопки и цвета меню</b>\nВыберите кнопку:", InlineKeyboardMarkup(inline_keyboard=rows))
+
+COLOR_NAMES = {"primary": "🟦 Синий", "success": "🟩 Зелёный", "danger": "🟥 Красный", "": "⬜️ Стандартный"}
+
+async def load_button_styles():
+    button_styles.overrides.clear()
+    for r in await db.fetchall("SELECT key, value FROM settings WHERE key LIKE 'btnstyle:%'"):
+        button_styles.overrides[r["key"].split(":", 1)[1]] = r["value"]
+
+@router.callback_query(F.data.startswith("adm:sty:"))
+async def cb_adm_styles(call: CallbackQuery):
+    page = int(call.data.split(":")[2])
+    size = 10
+    groups = button_styles.GROUPS
+    rows = []
+    for key, title, _ in groups[page * size:(page + 1) * size]:
+        col = button_styles.overrides.get(key)
+        mark = "▫️" if col is None else COLOR_NAMES[col].split()[0]
+        rows.append([mk_btn(text=f"{mark} {title}", callback_data=f"adm:styk:{key}")])
+    nav = []
+    if page > 0:
+        nav.append(mk_btn(text="◀️", callback_data=f"adm:sty:{page - 1}"))
+    if (page + 1) * size < len(groups):
+        nav.append(mk_btn(text="▶️", callback_data=f"adm:sty:{page + 1}"))
+    rows.append(nav)
+    rows.append([mk_btn(text="⬅️ Назад", callback_data="adm:buttons")])
+    await show_screen(call, "🎨 <b>Цвета кнопок</b>\nВыберите, какие кнопки перекрасить:", InlineKeyboardMarkup(inline_keyboard=rows))
+
+async def show_style_item(call: CallbackQuery, key: str):
+    index = next((i for i, g in enumerate(button_styles.GROUPS) if g[0] == key), None)
+    if index is None:
+        return
+    col = button_styles.overrides.get(key)
+    current = "как было изначально" if col is None else COLOR_NAMES[col]
+    cb = f"adm:stys:{key}:"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [mk_btn(text="🟦 Синий", callback_data=cb + "primary"), mk_btn(text="🟩 Зелёный", callback_data=cb + "success")],
+            [mk_btn(text="🟥 Красный", callback_data=cb + "danger"), mk_btn(text="⬜️ Стандартный", callback_data=cb + "none")],
+            [mk_btn(text="↩️ Как было", callback_data=cb + "reset")],
+            [mk_btn(text="⬅️ Назад", callback_data=f"adm:sty:{index // 10}")],
+        ]
+    )
+    await show_screen(call, f"🎨 <b>{button_styles.GROUPS[index][1]}</b>\nСейчас: <b>{current}</b>", kb)
+
+@router.callback_query(F.data.startswith("adm:styk:"))
+async def cb_adm_style_item(call: CallbackQuery):
+    await show_style_item(call, call.data.split(":")[2])
+
+@router.callback_query(F.data.startswith("adm:stys:"))
+async def cb_adm_style_set(call: CallbackQuery):
+    _, _, key, col = call.data.split(":")
+    if col == "reset":
+        await db.execute("DELETE FROM settings WHERE key=?", (f"btnstyle:{key}",))
+    else:
+        await db.set_setting(f"btnstyle:{key}", "" if col == "none" else col)
+    await load_button_styles()
+    await show_style_item(call, key)
 
 @router.callback_query(F.data.startswith("admbtn:"))
 async def cb_adm_btn_detail(call: CallbackQuery):
@@ -2405,6 +2495,7 @@ async def cb_adm_modes(call: CallbackQuery):
             [mk_btn(text="💰 Баланс Вкл/Выкл", callback_data="mod:tog:pay_balance"), mk_btn(text="💳 Карты Вкл/Выкл", callback_data="mod:tog:pay_card")],
             [mk_btn(text="🌙 Ночь Вкл/Выкл", callback_data="mod:tog:sleep_enabled"), mk_btn(text="⏰ Время сна", callback_data="mod:set:sleep_time")],
             [mk_btn(text="🤝 Бонус друга", callback_data="mod:set:ref_bonus"), mk_btn(text="💵 Мин. пополнение", callback_data="mod:set:min_deposit")],
+            [mk_btn(text="🔔 Порог баланса Donatix", callback_data="mod:set:dx_low_balance")],
             [mk_btn(text="⬅️ Назад", callback_data="adm:main")],
         ]
     )
@@ -2430,6 +2521,10 @@ async def cb_mod_set(call: CallbackQuery, state: FSMContext):
     elif key == "min_deposit":
         await state.set_state(AdminStates.set_min_dep)
         await show_screen(call, "💵 Введите минимальную сумму пополнения:", back_kb("adm:modes"))
+    elif key == "dx_low_balance":
+        limit = await db.get_setting("dx_low_balance", "5.0")
+        await state.set_state(AdminStates.set_dx_low)
+        await show_screen(call, f"🔔 Сейчас предупреждаю при балансе <b>{limit} USD</b> и ниже. Введите новый порог (число):", back_kb("adm:modes"))
 
 @router.message(AdminStates.set_sleep_time)
 async def msg_mod_sleep(message: Message, state: FSMContext):
@@ -2450,6 +2545,18 @@ async def msg_mod_ref(message: Message, state: FSMContext):
         await message.answer("❌ Введите число!")
         return
     await db.set_setting("ref_bonus", str(val))
+    await state.clear()
+    await message.answer("✅ Сохранено!", reply_markup=back_kb("adm:modes"))
+
+@router.message(AdminStates.set_dx_low)
+async def msg_mod_dx_low(message: Message, state: FSMContext):
+    try:
+        val = float((message.text or "").replace(",", "."))
+    except ValueError:
+        await message.answer("❌ Введите число!")
+        return
+    await db.set_setting("dx_low_balance", str(val))
+    await db.set_setting("dx_low_sent", "0")
     await state.clear()
     await message.answer("✅ Сохранено!", reply_markup=back_kb("adm:modes"))
 
@@ -3062,6 +3169,7 @@ async def job_daily_report():
 async def main():
     await db.init_db()
     await donatix.init_tables()
+    await load_button_styles()
     active_cbots = await db.fetchall("SELECT id, token FROM child_bots WHERE is_active=1")
     for cb in active_cbots:
         await start_child_bot_instance(cb["id"], cb["token"])
@@ -3070,6 +3178,7 @@ async def main():
     scheduler.add_job(job_remind_abandoned, "interval", minutes=5)
     scheduler.add_job(job_daily_report, "cron", hour=23, minute=59)
     scheduler.add_job(job_check_supplier, "interval", seconds=20)
+    scheduler.add_job(job_check_dx_balance, "interval", minutes=5)
     scheduler.start()
 
     await bot.delete_webhook(drop_pending_updates=False)
