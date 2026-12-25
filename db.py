@@ -1,8 +1,10 @@
 import aiosqlite
+import os
 import random
 from datetime import datetime
 
-DB_PATH = "shop.db"
+# На Railway база лежит на постоянном диске, иначе рядом с кодом.
+DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ""), "shop.db")
 
 DEFAULT_BUTTONS = [
     ("games", "main", 1, 1, "🎮 Игры", "🎮 Бозиҳо", "primary", "", 1),
@@ -161,6 +163,7 @@ class Database:
             await db.execute("CREATE TABLE IF NOT EXISTS child_products (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, product_id INTEGER, custom_name TEXT DEFAULT '', custom_price REAL DEFAULT 0.0, is_active INTEGER DEFAULT 1, UNIQUE(bot_id, product_id))")
             await db.execute("CREATE TABLE IF NOT EXISTS child_users (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, user_id INTEGER, username TEXT, balance REAL DEFAULT 0.0, UNIQUE(bot_id, user_id))")
             await db.execute("CREATE TABLE IF NOT EXISTS child_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_num TEXT UNIQUE, bot_id INTEGER, user_id INTEGER, username TEXT, product_id INTEGER, product_name TEXT, qty INTEGER DEFAULT 1, player_id TEXT, retail_amount REAL, wholesale_amount REAL, receipt_file_id TEXT DEFAULT '', receipt_unique_id TEXT DEFAULT '', status TEXT DEFAULT 'pending', created_at TEXT)")
+            await db.execute("CREATE TABLE IF NOT EXISTS promo_pending (user_id INTEGER PRIMARY KEY, disc REAL)")
             await db.commit()
             await self._seed_defaults(db)
     async def _seed_defaults(self, db):
