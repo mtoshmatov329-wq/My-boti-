@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 from datetime import datetime, timedelta
@@ -7,7 +8,7 @@ from typing import Dict
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramUnauthorizedError
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -20,6 +21,7 @@ from aiogram.types import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+import donatix
 from db import db
 
 BOT_TOKEN = "8663553469:AAEXAn7MhUBE2z1ohVqmMMBzopqL8f--PRs"
@@ -1175,6 +1177,119 @@ async def cb_ord_back(call: CallbackQuery):
     )
     await call.message.edit_reply_markup(reply_markup=kb)
 
+async def finish_product_order(o: dict, delivery: str = ""):
+    await db.execute("UPDATE users SET total_spent = total_spent + ? WHERE user_id=?", (o["amount"], o["user_id"]))
+    text = f"✅ Ваш заказ <b>{o['order_num']}</b> ({o['game_name']} — {o['product_name']}) успешно выполнен!"
+    if delivery and not o["child_bot_id"]:
+        text += f"\n\n<code>{html.escape(delivery)}</code>"
+    try:
+        await bot.send_message(o["user_id"], text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    if o["child_bot_id"]:
+        await notify_child_order_done(o)
+
+async def process_supplier_order(o: dict, notify_wait: bool = True):
+    mapping = await donatix.get_mapping(o["product_id"])
+    if not mapping:
+        await db.claim_order(o["id"], "processing", "pending")
+        return
+    result, error, delivery = await donatix.deliver(o, mapping)
+    num = o["order_num"]
+    kb = None
+    if result == "done":
+        if not await db.claim_order(o["id"], "processing", "done"):
+            return
+        await finish_product_order(o, delivery)
+        text = f"✅ Заказ {num}: товар выдан через Donatix."
+        kb = InlineKeyboardMarkup(inline_keyboard=[[mk_btn(text="📸 Опубликовать в канал отзывов", callback_data=f"ord_pub:{o['id']}", style="primary")]])
+    elif result == "failed":
+        if not await db.claim_order(o["id"], "processing", "pending"):
+            return
+        text = f"❌ Заказ {num} не выдан: {html.escape(error)}\nИсправьте причину и нажмите «Повторить»."
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            mk_btn(text="🔁 Повторить", callback_data=f"ord_ok:{o['id']}", style="success"),
+            mk_btn(text="❌ Отменить", callback_data=f"ord_rej:{o['id']}", style="danger"),
+        ]])
+    elif notify_wait:
+        text = f"⏳ Заказ {num} в работе у поставщика. Напишу, когда будет готово."
+    else:
+        return
+    try:
+        await bot.send_message(ADMIN_ID, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+async def job_check_supplier():
+    if not donatix.get_key():
+        return
+    for o in await db.fetchall("SELECT * FROM orders WHERE status='processing'"):
+        try:
+            await process_supplier_order(o, notify_wait=False)
+        except Exception as e:
+            logging.error(f"Donatix order {o['id']}: {e}")
+
+@router.message(Command("dx"), F.from_user.id == ADMIN_ID)
+async def cmd_dx(message: Message):
+    rows = await db.fetchall(
+        """SELECT p.id, p.name_ru, g.name_ru AS game, r.name_ru AS region, m.dx_id, m.quantity
+        FROM products p JOIN games g ON g.id = p.game_id
+        LEFT JOIN regions r ON r.id = p.region_id
+        LEFT JOIN dx_map m ON m.product_id = p.id ORDER BY g.id, p.region_id, p.id"""
+    )
+    lines = ["Ваши товары (номер — название — ID в Donatix):"]
+    for r in rows:
+        region = f" {r['region']}" if r["region"] else ""
+        qty = f" x{r['quantity']}" if r["quantity"] else ""
+        lines.append(f"{r['id']} — {r['game']}{region}, {r['name_ru']} — {(r['dx_id'] + qty) if r['dx_id'] else 'вручную'}")
+    if donatix.get_key():
+        _, data = await donatix.api("GET", "/balance")
+        lines.append(f"\nБаланс Donatix: {data.get('balance')} USD" if data.get("ok") else f"\nDonatix: {data.get('error')}")
+    else:
+        lines.append("\nКлюч Donatix не найден (файл donatix_key.txt).")
+    lines.append("\n/dxfind алмазы — найти ID\n/dxset 1 topup-xxxx — привязать\n/dxset 9 tg-stars 50 — для Stars\n/dxset 1 off — вернуть ручную выдачу")
+    text = "\n".join(lines)
+    for i in range(0, len(text), 4000):
+        await message.answer(text[i:i + 4000])
+
+@router.message(Command("dxfind"), F.from_user.id == ADMIN_ID)
+async def cmd_dxfind(message: Message, command: CommandObject):
+    if not command.args or not donatix.get_key():
+        await message.answer("Напишите так: /dxfind ff (нужен ключ в donatix_key.txt)")
+        return
+    status, data = await donatix.api("GET", "/products", params={"q": command.args, "limit": 40})
+    if not data.get("ok"):
+        await message.answer(f"Donatix: {data.get('error', status)}")
+        return
+    lines = [
+        f"{p['product_id']} — {p.get('category_name', '')} {p.get('region_title') or ''} {p.get('name', '')} — {p.get('price_usd')} USD"
+        for p in data.get("items", [])
+    ]
+    await message.answer("\n".join(lines)[:4000] or "Ничего не найдено")
+
+@router.message(Command("dxset"), F.from_user.id == ADMIN_ID)
+async def cmd_dxset(message: Message, command: CommandObject):
+    args = (command.args or "").split()
+    if len(args) not in (2, 3) or not args[0].isdigit() or (len(args) == 3 and not args[2].isdigit()):
+        await message.answer("Напишите так: /dxset НОМЕР_ТОВАРА ID_DONATIX\nНомера товаров: /dx")
+        return
+    pid, dx_id = int(args[0]), args[1]
+    if not await db.fetchone("SELECT 1 FROM products WHERE id=?", (pid,)):
+        await message.answer("Товара с таким номером нет. Смотрите /dx")
+        return
+    if dx_id == "off":
+        await db.execute("DELETE FROM dx_map WHERE product_id=?", (pid,))
+        await message.answer("✅ Этот товар снова выдаётся вручную.")
+        return
+    if dx_id == "tg-stars" and len(args) != 3:
+        await message.answer("Для Stars добавьте количество: /dxset 9 tg-stars 50")
+        return
+    await db.execute(
+        "INSERT OR REPLACE INTO dx_map (product_id, dx_id, quantity) VALUES (?, ?, ?)",
+        (pid, dx_id, int(args[2]) if len(args) == 3 else 0),
+    )
+    await message.answer("✅ Привязано.")
+
 @router.callback_query(F.data.startswith("ord_ok:"))
 async def cb_ord_ok(call: CallbackQuery):
     if not await is_admin_or_mod(call.from_user.id):
@@ -1185,8 +1300,21 @@ async def cb_ord_ok(call: CallbackQuery):
         await call.answer("Заказ уже обработан!", show_alert=True)
         return
 
-    await db.execute("UPDATE orders SET status='done' WHERE id=?", (oid,))
+    mapping = await donatix.get_mapping(o["product_id"]) if o["order_type"] == "product" else None
+    if mapping and not donatix.get_key():
+        await call.answer("❌ Нет ключа Donatix. Добавьте файл donatix_key.txt", show_alert=True)
+        return
+    # Забираем заказ атомарно, чтобы двойное нажатие не выдало товар дважды.
+    if not await db.claim_order(oid, "pending", "processing" if mapping else "done"):
+        await call.answer("Заказ уже обработан!", show_alert=True)
+        return
+
     cur = await db.get_setting("currency", "₽")
+    if mapping:
+        await call.answer("⏳ Отправляю поставщику...")
+        await process_supplier_order(o)
+        return
+
     if o["order_type"] == "deposit":
         amt = float(o["amount"])
         b_min = float(await db.get_setting("deposit_bonus_min", "1000.0"))
@@ -1198,13 +1326,7 @@ async def cb_ord_ok(call: CallbackQuery):
         except Exception:
             pass
     else:
-        await db.execute("UPDATE users SET total_spent = total_spent + ? WHERE user_id=?", (o["amount"], o["user_id"]))
-        try:
-            await bot.send_message(o["user_id"], f"✅ Ваш заказ <b>{o['order_num']}</b> ({o['game_name']} — {o['product_name']}) успешно выполнен!", parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
-        if o["child_bot_id"]:
-            await notify_child_order_done(o)
+        await finish_product_order(o)
 
     old_text = call.message.caption or call.message.text or ""
     new_text = old_text + "\n\n✅ <b>СТАТУС: ПОДТВЕРЖДЁН</b>"
@@ -1242,7 +1364,12 @@ async def cb_ord_rej(call: CallbackQuery):
     if not o or o["status"] != "pending":
         await call.answer("Уже обработано!", show_alert=True)
         return
-    await db.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,))
+    if await donatix.has_supplier_units(oid):
+        await call.answer("⚠️ Часть заказа уже у поставщика, отменить нельзя.", show_alert=True)
+        return
+    if not await db.claim_order(oid, "pending", "rejected"):
+        await call.answer("Уже обработано!", show_alert=True)
+        return
     if o["pay_method"] == "balance" and o["order_type"] == "product":
         await db.change_balance(o["user_id"], float(o["amount"]))
     try:
@@ -1264,6 +1391,9 @@ async def cb_ord_fake(call: CallbackQuery):
     oid = int(call.data.split(":")[1])
     o = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
     if not o:
+        return
+    if await donatix.has_supplier_units(oid) or o["status"] == "processing":
+        await call.answer("⚠️ Заказ уже отправлен поставщику.", show_alert=True)
         return
     await db.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,))
     await db.update_user(o["user_id"], is_banned=1)
@@ -1422,7 +1552,7 @@ async def msg_adm_find_ord(message: Message, state: FSMContext):
         return
     await state.clear()
     cur = await db.get_setting("currency", "₽")
-    st_map = {"draft": "Не оплачен", "pending": "⏳ Ожидает", "done": "✅ Выполнен", "rejected": "❌ Отменён"}
+    st_map = {"draft": "Не оплачен", "pending": "⏳ Ожидает", "processing": "🔄 У поставщика", "done": "✅ Выполнен", "rejected": "❌ Отменён"}
     cap = (
         f"🔍 <b>Заказ {o['order_num']}</b>\n"
         f"<blockquote>🎮 Игра: <b>{o['game_name']}</b>\n"
@@ -2861,6 +2991,7 @@ async def job_daily_report():
 
 async def main():
     await db.init_db()
+    await donatix.init_tables()
     active_cbots = await db.fetchall("SELECT id, token FROM child_bots WHERE is_active=1")
     for cb in active_cbots:
         await start_child_bot_instance(cb["id"], cb["token"])
@@ -2868,6 +2999,7 @@ async def main():
     scheduler = AsyncIOScheduler()
     scheduler.add_job(job_remind_abandoned, "interval", minutes=5)
     scheduler.add_job(job_daily_report, "cron", hour=23, minute=59)
+    scheduler.add_job(job_check_supplier, "interval", seconds=20)
     scheduler.start()
 
     await bot.delete_webhook(drop_pending_updates=True)
