@@ -132,6 +132,7 @@ TEXTS = {
         "choose_region": "🌍 <b>Выбор региона</b>\nУкажите регион вашего аккаунта:",
         "choose_prod": "💎 <b>Выбор набора</b>\nНажмите на подходящий пакет:",
         "ask_digits": "🔢 Введите ваш игровой <b>ID</b> (только цифры):",
+        "ask_id_nick": "🆔 Отправьте ID и ник через пробел, например: <code>12345678 MyNick</code>",
         "err_digits": "❌ Ошибка! Игровой ID должен состоять только из цифр. Попробуйте ещё раз:",
         "ask_mlbb": "🔢 Введите <b>User ID</b> и <b>Zone ID</b> через пробел (например: <code>12345678 1234</code>):",
         "err_mlbb": "❌ Введите два числа через пробел (User ID и Zone ID):",
@@ -171,6 +172,7 @@ TEXTS = {
         "choose_region": "🌍 <b>Интихоби минтақа</b>\nМинтақаи аккаунти худро интихоб кунед:",
         "choose_prod": "💎 <b>Интихоби маҷмӯа</b>\nБастаи лозимиро пахш кунед:",
         "ask_digits": "🔢 <b>ID</b>-и бозии худро ворид кунед (танҳо рақамҳо):",
+        "ask_id_nick": "🆔 ID ва никро бо фосила фиристед, масалан: <code>12345678 MyNick</code>",
         "err_digits": "❌ Хато! ID-и бозӣ бояд танҳо аз рақамҳо иборат бошад. Аз нав кӯшиш кунед:",
         "ask_mlbb": "🔢 <b>User ID</b> ва <b>Zone ID</b>-ро бо фосила ворид кунед (масалан: <code>12345678 1234</code>):",
         "err_mlbb": "❌ Ду рақамро бо фосила ворид кунед (User ID ва Zone ID):",
@@ -621,7 +623,7 @@ async def cb_select_prod(call: CallbackQuery, state: FSMContext):
     )
     await state.set_state(UserStates.enter_player_id)
     back_to = f"reg:{game['id']}:{prod['region_id']}" if prod["region_id"] else f"game:{game['id']}"
-    prompt_key = "ask_mlbb" if game["id_type"] == "mlbb" else ("ask_user" if game["id_type"] == "username" else "ask_digits")
+    prompt_key = {"mlbb": "ask_mlbb", "username": "ask_user", "id_nick": "ask_id_nick"}.get(game["id_type"], "ask_digits")
     await show_screen(call, t(lang, prompt_key), back_kb(back_to, lang))
 
 @router.message(UserStates.enter_player_id)
@@ -641,6 +643,11 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
         parts = val.split()
         if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
             await message.answer(t(lang, "err_mlbb"))
+            return
+    elif id_type == "id_nick":
+        parts = val.split()
+        if len(parts) < 2 or not parts[0].isdigit() or set(val) & set("<>&"):
+            await message.answer(t(lang, "ask_id_nick"))
             return
     elif id_type == "username" and (not val.startswith("@") or len(val) < 4 or " " in val):
         await message.answer(t(lang, "err_user"))
@@ -678,7 +685,7 @@ async def render_order_confirm(target: Message | CallbackQuery, state: FSMContex
     back_to = f"reg:{data['game_id']}:{data['reg_id']}" if data.get("reg_id") else f"game:{data['game_id']}"
     if data.get("player_name"):
         label = "Имя в игре" if lang == "ru" else "Ном дар бозӣ"
-        txt += f"\n👤 {label}: <b>{html.escape(data['player_name'])}</b>"
+        txt = f"✅ {label}:\n<blockquote>👤 <b>{html.escape(data['player_name'])}</b></blockquote>\n{txt}"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -1297,6 +1304,36 @@ async def finish_product_order(o: dict, delivery: str = ""):
     if o["child_bot_id"]:
         await notify_child_order_done(o)
 
+async def refund_order(o: dict):
+    """Возвращает деньги на баланс, когда поставщик не смог выдать заказ из-за нехватки средств."""
+    amount = float(o["amount"])
+    cur = await db.get_setting("currency", "₽")
+    await db.change_balance(o["user_id"], amount)
+    try:
+        await bot.send_message(
+            o["user_id"],
+            f"↩️ Заказ <b>{o['order_num']}</b> сейчас выполнить не получилось. <b>{amount} {cur}</b> возвращено на ваш баланс.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+    if not o["child_bot_id"]:
+        return
+    co = await db.fetchone("SELECT * FROM child_orders WHERE order_num=?", (o["order_num"],))
+    if not co:
+        return
+    await db.execute("UPDATE child_orders SET status='rejected' WHERE id=?", (co["id"],))
+    await db.execute(
+        "UPDATE child_bots SET total_orders = total_orders - 1, total_profit = total_profit - ? WHERE id=?",
+        (max(0.0, float(co["retail_amount"]) - float(co["wholesale_amount"])), o["child_bot_id"]),
+    )
+    child = child_bots_pool.get(o["child_bot_id"])
+    if child:
+        try:
+            await child.send_message(co["user_id"], f"❌ Заказ <b>{co['order_num']}</b> не выполнен. Напишите продавцу для возврата оплаты.", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
 async def process_supplier_order(o: dict, notify_wait: bool = True):
     mapping = await donatix.get_mapping(o["product_id"])
     if not mapping:
@@ -1311,6 +1348,12 @@ async def process_supplier_order(o: dict, notify_wait: bool = True):
         await finish_product_order(o, delivery)
         text = f"✅ Заказ {num}: товар выдан через Donatix."
         kb = InlineKeyboardMarkup(inline_keyboard=[[mk_btn(text="📸 Опубликовать в канал отзывов", callback_data=f"ord_pub:{o['id']}", style="primary")]])
+    elif result == "failed" and donatix.NO_FUNDS in error and not await donatix.has_supplier_units(o["id"]):
+        if not await db.claim_order(o["id"], "processing", "rejected"):
+            return
+        await refund_order(o)
+        text = (f"💸 Заказ {num} отменён: на балансе Donatix не хватает денег.\n"
+                f"{o['amount']} возвращено клиенту на баланс в боте. Пополните Donatix.\n{html.escape(error)}")
     elif result == "failed":
         if not await db.claim_order(o["id"], "processing", "pending"):
             return
@@ -2109,12 +2152,16 @@ async def msg_admp_price(message: Message, state: FSMContext):
         await message.answer("❌ Введите число!")
         return
     data = await state.get_data()
-    await db.execute(
+    pid = await db.execute(
         "INSERT INTO products (game_id, region_id, name_ru, name_tj, price, is_active) VALUES (?, ?, ?, ?, ?, 1)",
         (data["add_gid"], data["add_rid"], data["p_ru"], data["p_tj"], pr),
     )
     await state.clear()
-    await message.answer("✅ Товар добавлен!", reply_markup=back_kb(f"admg:{data['add_gid']}"))
+    text = "✅ Товар добавлен!"
+    if donatix.get_key():
+        done, _ = await donatix.auto_map(only=pid)
+        text += f"\n🤖 Автовыдача включена: {done[0]}" if done else "\n✋ Выдаётся вручную: такого товара у поставщика не нашлось."
+    await message.answer(html.escape(text), reply_markup=back_kb(f"admg:{data['add_gid']}"))
 
 @router.callback_query(F.data.startswith("admp:"))
 async def cb_admp_detail(call: CallbackQuery):
@@ -2832,6 +2879,9 @@ def build_child_router(bot_id: int) -> Router:
         data = await state.get_data()
         if data["c_id_type"] == "digits" and not val.isdigit():
             await message.answer("❌ Игровой ID должен состоять только из цифр. Попробуйте ещё раз:")
+            return
+        if data["c_id_type"] == "id_nick" and (len(val.split()) < 2 or not val.split()[0].isdigit() or set(val) & set("<>&")):
+            await message.answer("🆔 Отправьте ID и ник через пробел, например: 12345678 MyNick")
             return
         player_name, not_found = await donatix.lookup_player(data["c_prod_id"], val)
         if not_found:

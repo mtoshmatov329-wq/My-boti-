@@ -14,6 +14,7 @@ KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "donatix_key
 # Ключ, введённый в админ-панели: на Railway лежит на постоянном диске.
 SAVED_KEY_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.path.dirname(KEY_FILE), "donatix_key.txt")
 # Ответы, после которых неизвестно, создан ли заказ: повторяем с тем же Idempotency-Key.
+NO_FUNDS = "Недостаточно средств"  # на балансе Donatix не хватило денег
 UNCERTAIN_CODES = {"rate_limited", "temporarily_unavailable", "supplier_unavailable", "idempotency_key_reused"}
 _locks: dict[int, asyncio.Lock] = {}
 
@@ -79,15 +80,13 @@ async def build_body(order: dict, mapping: dict):
         return None, data.get("error", f"HTTP {status}")
     product = data.get("item") or data.get("product") or data
     values = order["player_id"].split()
-    fields = {}
-    for field in product.get("fields") or []:
-        key = field["key"]
-        if key in ("player_id", "telegram_username"):
-            fields[key] = values[0] if values else ""
-        elif len(values) > 1:
-            fields[key] = values[1]
-        else:
-            return None, f"Donatix требует поле «{field.get('label', key)}», а в заказе его нет"
+    specs = product.get("fields") or []
+    if len(values) < len(specs):
+        label = specs[len(values)].get("label", specs[len(values)]["key"])
+        return None, f"Donatix требует поле «{label}», а в заказе его нет"
+    fields = {f["key"]: values[i] for i, f in enumerate(specs)}
+    if specs and len(values) > len(specs):  # ник из нескольких слов
+        fields[specs[-1]["key"]] = " ".join(values[len(specs) - 1:])
     body = {"product_id": mapping["dx_id"], "fields": fields}
     qty = max(1, int(order["qty"]))
     if mapping["quantity"]:  # Stars и т.п.: один заказ на всё количество
@@ -108,7 +107,7 @@ CATEGORIES = {
 
 async def _shop_product(product_id: int):
     return await db.fetchone(
-        """SELECT p.name_ru, g.code, COALESCE(r.name_ru, '') AS region FROM products p
+        """SELECT p.name_ru, g.code, g.name_ru AS game, COALESCE(r.name_ru, '') AS region FROM products p
         JOIN games g ON g.id = p.game_id LEFT JOIN regions r ON r.id = p.region_id WHERE p.id=?""",
         (product_id,),
     )
@@ -149,38 +148,97 @@ async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool]:
     if data.get("valid"):
         return str(data.get("player_name") or ""), False
     # Отклоняем ID только если регион известен точно (товар привязан вручную или /dxauto).
-    return "", bool(mapping)
+    return "", bool(mapping) and len(values) == 1
 
 
-async def auto_map() -> tuple[list[str], list[str]]:
-    """Привязывает Free Fire, UC и Stars по точному количеству. Уже привязанное не трогает."""
+# Слова из названий товаров, означающие одно и то же
+SYNONYMS = {
+    "diamond": ("diamonds", "алмаз", "алмаза", "алмазы", "алмазов", "алмос"),
+    "gold": ("золото", "золота", "тилло"),
+    "coin": ("coins", "монета", "монеты", "монет"),
+    "gem": ("gems", "гем", "гемы", "гемов"),
+    "uc": ("юс",),
+}
+_WORDS = {word: unit for unit, words in SYNONYMS.items() for word in words}
+# Игры из стандартного набора; остальные ищутся по названию
+GAME_CATEGORIES = {"so2": "vd_67"}
+
+
+def _parse_item(name: str) -> tuple[int, frozenset]:
+    """«💎 100+10 алмазов» -> (110, {"diamond"}), чтобы сравнивать с «110 Diamonds»."""
+    text = re.sub(r"(?<=\d)[ .,](?=\d{3}(?!\d))", "", name.lower())
+    total = sum(int(n) for n in re.findall(r"\d+", text))
+    return total, frozenset(_WORDS.get(w, w) for w in re.findall(r"[a-zа-яё]+", text))
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]", "", name.lower())
+
+
+def _game_category(shop: dict, categories: list) -> str:
+    if shop["code"] == "ff":
+        # Бразилию по решению владельца выдаём вручную (ник всё равно проверяется).
+        return "" if "Бразил" in shop["region"] else _category(shop)
+    known = _category(shop) or GAME_CATEGORIES.get(shop["code"], "")
+    if known or shop["region"]:
+        return known
+    wanted, found = _norm(shop["game"]), {}
+    for c in categories:
+        base, _, tail = c["name"].partition(" (")
+        if _norm(base) == wanted:
+            found[tail.rstrip(")")] = c["category_id"]
+    return found.get("") or found.get("Global") or found.get("Auto") or ""
+
+
+async def auto_map(only: int | None = None) -> tuple[list[str], list[str]]:
+    """Привязывает товары при точном совпадении игры, количества и валюты. Уже привязанное не трогает."""
     done, skipped = [], []
     catalog: dict[str, list] = {}
+    categories = None
     for p in await db.fetchall("SELECT id FROM products ORDER BY id"):
-        if await get_mapping(p["id"]):
+        if (only is not None and p["id"] != only) or await get_mapping(p["id"]):
             continue
         shop = await _shop_product(p["id"])
         if not shop:
             continue
-        label = f"{p['id']} — {shop['name_ru']} {shop['region']}".strip()
-        numbers = re.search(r"(\d+)(?:\s*\+\s*(\d+))?", shop["name_ru"])
-        total = sum(int(n) for n in numbers.groups() if n) if numbers else 0
-        dx_id, quantity, found = "", 0, ""
-        if shop["code"] == "tg_stars" and total >= 50:
-            dx_id, quantity, found = "tg-stars", total, f"{total} Stars"
-        elif shop["code"] in ("ff", "pubg") and total:
-            category = _category(shop)
+        label = f"{p['id']} — {shop['game']} {shop['region']}: {shop['name_ru']}"
+        total, words = _parse_item(shop["name_ru"])
+        dx_id, quantity, found, id_type = "", 0, "", ""
+        if shop["code"] == "tg_stars":
+            if total >= 50:
+                dx_id, quantity, found = "tg-stars", total, f"{total} Stars"
+        elif shop["code"] == "tg_prem":
+            if total in (3, 6, 12) and words & {"мес", "месяц", "месяца", "месяцев", "month", "months"}:
+                dx_id, found = f"tg-premium-{total}", f"Premium {total} мес."
+        else:
+            if categories is None:
+                _, data = await api("GET", "/categories")
+                categories = [c for c in data.get("items") or [] if c.get("kind") == "topup"]
+            category = _game_category(shop, categories)
             if category and category not in catalog:
                 _, data = await api("GET", "/products", params={"category_id": category, "limit": 500})
                 catalog[category] = data.get("items") or []
-            want = f"{total} {'Diamonds' if shop['code'] == 'ff' else 'UC'}"
-            for item in catalog.get(category, []):
-                if item["name"] == want:
-                    dx_id, found = item["product_id"], f"{want}, {item['price_usd']} USD"
+            matches = [i for i in catalog.get(category, []) if words and _parse_item(i["name"]) == (total, words)]
+            if matches:
+                item = min(matches, key=lambda i: float(i["price_usd"]))
+                keys = [f["key"] for f in item.get("fields") or []]
+                # Что спросить у покупателя, чтобы заказ прошёл у поставщика
+                if len(keys) == 1 and keys[0] in ("player_id", "user_id", "uid", "id", "role_id", "character_id", "account_id"):
+                    ok = True
+                elif keys in (["player_id", "server"], ["player_id", "server_id"]) and category.startswith("mobile_legends"):
+                    ok, id_type = True, "mlbb"
+                elif keys == ["id", "nickname"]:
+                    ok, id_type = True, "id_nick"
+                else:
+                    ok = False
+                if ok:
+                    dx_id, found = item["product_id"], f"{item['name']}, {item['price_usd']} USD"
         if not dx_id:
             skipped.append(label)
             continue
         await db.execute("INSERT INTO dx_map (product_id, dx_id, quantity) VALUES (?, ?, ?)", (p["id"], dx_id, quantity))
+        if id_type:
+            await db.execute("UPDATE games SET id_type=? WHERE id=(SELECT game_id FROM products WHERE id=?)", (id_type, p["id"]))
         done.append(f"{label} → {found}")
     return done, skipped
 
@@ -197,6 +255,8 @@ def _apply(unit: dict, status: int, data: dict):
             unit["delivery"] = d if isinstance(d, str) else json.dumps(d, ensure_ascii=False)
         return
     unit["error"] = str(data.get("error") or f"HTTP {status}")
+    if (status == 402 or data.get("code") == "insufficient_balance") and NO_FUNDS not in unit["error"]:
+        unit["error"] = f"{NO_FUNDS}: {unit['error']}"
     # Статус уже созданного заказа не меняем из-за ошибки проверки.
     if not unit["dx_order_id"] and 400 <= status < 500 and data.get("code") not in UNCERTAIN_CODES and status != 429:
         unit["status"] = "failed"  # Donatix точно отказал, деньги не списаны
