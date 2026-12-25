@@ -23,6 +23,7 @@ from aiogram.types import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 import button_styles
+import backup
 import donatix
 from db import db
 
@@ -686,6 +687,10 @@ async def render_order_confirm(target: Message | CallbackQuery, state: FSMContex
     if data.get("player_name"):
         label = "Имя в игре" if lang == "ru" else "Ном дар бозӣ"
         txt = f"✅ {label}:\n<blockquote>👤 <b>{html.escape(data['player_name'])}</b></blockquote>\n{txt}"
+    if data.get("reg_name"):
+        reg = html.escape(data["reg_name"])
+        txt += (f"\n\n⚠️ Выбран регион <b>{reg}</b>. Если ваш аккаунт из другого региона, нажмите «Назад» и выберите свой, иначе алмазы не придут." if lang == "ru"
+                else f"\n\n⚠️ Минтақаи интихобшуда: <b>{reg}</b>. Агар аккаунти шумо аз минтақаи дигар бошад, «Бозгашт»-ро пахш карда, минтақаи худро интихоб кунед, вагарна алмосҳо намеоянд.")
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -3328,6 +3333,7 @@ async def job_daily_report():
         pass
 
 async def main():
+    await backup.restore()
     await db.init_db()
     await donatix.init_tables()
     await load_button_styles()
@@ -3340,10 +3346,14 @@ async def main():
     scheduler.add_job(job_daily_report, "cron", hour=23, minute=59)
     scheduler.add_job(job_check_supplier, "interval", seconds=20)
     scheduler.add_job(job_check_dx_balance, "interval", minutes=5)
+    scheduler.add_job(backup.save, "interval", seconds=10)
     scheduler.start()
 
     await bot.delete_webhook(drop_pending_updates=False)
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await backup.save()
 
 if __name__ == "__main__":
     asyncio.run(main())

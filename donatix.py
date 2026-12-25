@@ -141,14 +141,14 @@ async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool]:
         dx_id = _check_cache[category]
     fields = {"player_id": values[0]}
     if len(values) > 1:
-        fields["server_id"] = values[1]
+        fields["server_id"] = fields["server"] = values[1]
     _, data = await api("POST", "/accounts/check", json={"product_id": dx_id, "fields": fields})
     if not data.get("ok") or not data.get("supported"):
         return "", False
     if data.get("valid"):
         return str(data.get("player_name") or ""), False
-    # Отклоняем ID только если регион известен точно (товар привязан вручную или /dxauto).
-    return "", bool(mapping) and len(values) == 1
+    # valid = None значит «проверка сейчас недоступна» — тогда продажу не блокируем.
+    return "", data.get("valid") is False
 
 
 # Слова из названий товаров, означающие одно и то же
