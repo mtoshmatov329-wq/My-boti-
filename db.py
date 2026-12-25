@@ -351,6 +351,12 @@ class Database:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def claim_order(self, order_id: int, old: str, new: str) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            cur = await db.execute("UPDATE orders SET status=? WHERE id=? AND status=?", (new, order_id, old))
+            await db.commit()
+            return cur.rowcount > 0
+
     async def execute(self, query: str, params: tuple = ()):
         async with aiosqlite.connect(self.path) as db:
             cur = await db.execute(query, params)
