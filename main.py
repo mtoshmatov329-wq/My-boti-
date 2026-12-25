@@ -45,12 +45,14 @@ dp.include_router(router)
 child_bots_pool: Dict[int, Bot] = {}
 child_tasks: Dict[int, asyncio.Task] = {}
 
-def mk_btn(text: str, callback_data: str | None = None, url: str | None = None, style: str = "") -> InlineKeyboardButton:
+def mk_btn(text: str, callback_data: str | None = None, url: str | None = None, style: str = "", switch_inline_query: str | None = None) -> InlineKeyboardButton:
     kwargs = {"text": text}
     if url:
         kwargs["url"] = url
     elif callback_data:
         kwargs["callback_data"] = callback_data
+    elif switch_inline_query is not None:
+        kwargs["switch_inline_query"] = switch_inline_query
     if style in ("primary", "success", "danger"):
         kwargs["style"] = style
     try:
@@ -206,6 +208,26 @@ async def is_admin_or_mod(user_id: int) -> str:
     if u and u.get("role") == "mod":
         return "mod"
     return ""
+
+MOD_CALLBACKS = ("adm:main", "adm:stats", "adm:tickets", "adm:find_ord", "tck:", "ord_")
+ADMIN_CALLBACKS = (
+    "adm:", "usr:", "ud_", "lnk:", "mod:", "admcbot:", "cb_tog:", "cb_del:", "admbtn:", "btnedit:",
+    "btncol:", "admsec:", "secedit:", "admg", "admr:", "admp", "admbnk", "bnk", "prm", "mail:",
+)
+
+@router.callback_query.outer_middleware()
+async def guard_admin_callbacks(handler, call: CallbackQuery, data: dict):
+    cd = call.data or ""
+    if cd.startswith(MOD_CALLBACKS):
+        allowed = bool(await is_admin_or_mod(call.from_user.id))
+    elif cd.startswith(ADMIN_CALLBACKS):
+        allowed = call.from_user.id == ADMIN_ID
+    else:
+        allowed = True
+    if not allowed:
+        await call.answer("⛔️ Нет доступа", show_alert=True)
+        return None
+    return await handler(call, data)
 
 async def check_op(user_id: int) -> bool:
     if user_id == ADMIN_ID:
@@ -369,7 +391,7 @@ async def ask_language(target: Message | CallbackQuery):
 
 async def send_op_prompt(target: Message | CallbackQuery, lang: str):
     ch = await db.get_setting("op_channel", "")
-    url = f"https://t.me{ch.lstrip('@')}" if ch else "https://t.me"
+    url = ch if ch.startswith("http") else f"https://t.me/{ch.lstrip('@')}"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [mk_btn(text=t(lang, "op_btn"), url=url, style="primary")],
@@ -574,7 +596,8 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
 
 async def calc_order_total(user: dict, data: dict) -> float:
     base = float(data["unit_price"]) * int(data["qty"])
-    promo_disc = float(data.get("promo_disc", 0.0))
+    promo = await db.fetchone("SELECT disc FROM promo_pending WHERE user_id=?", (user["user_id"],))
+    promo_disc = float(promo["disc"]) if promo else 0.0
     if promo_disc > 0:
         base = base * (1 - promo_disc / 100.0)
     return round(max(1.0, base), 2)
@@ -674,6 +697,7 @@ async def cb_pay_balance(call: CallbackQuery, state: FSMContext):
         VALUES (?, ?, ?, 'product', ?, ?, ?, ?, ?, ?, ?, 'balance', 'pending', ?)""",
         (num, user["user_id"], user["username"], data["game_name"], data.get("reg_name", ""), data["prod_id"], data["prod_name"], data["qty"], data["player_id"], total, datetime.now().isoformat()),
     )
+    await db.execute("DELETE FROM promo_pending WHERE user_id=?", (user["user_id"],))
     await state.clear()
     await show_screen(call, t(lang, "order_paid_bal", num=num), back_kb("go:main", lang))
     await notify_admin_new_order(oid)
@@ -749,6 +773,10 @@ async def msg_wait_receipt(message: Message, state: FSMContext):
     await db.execute(
         "UPDATE orders SET receipt_file_id=?, receipt_unique_id=?, is_suspicious=?, status='pending' WHERE id=?",
         (fid, uid_file, is_susp, oid),
+    )
+    await db.execute(
+        "DELETE FROM promo_pending WHERE user_id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND order_type='product')",
+        (user["user_id"], oid),
     )
     await state.clear()
     await message.answer(t(lang, "order_sent", num=num), reply_markup=back_kb("go:main", lang), parse_mode=ParseMode.HTML)
@@ -973,7 +1001,7 @@ async def msg_enter_promo(message: Message, state: FSMContext):
         await message.answer(ok_msg, reply_markup=back_kb("go:main", lang), parse_mode=ParseMode.HTML)
     else:
         await state.clear()
-        await state.update_data(promo_disc=promo["value"])
+        await db.execute("INSERT OR REPLACE INTO promo_pending (user_id, disc) VALUES (?, ?)", (user["user_id"], promo["value"]))
         ok_msg2 = (
             f"🎉 Промокод <b>{code}</b> активирован! Скидка <b>{promo['value']}%</b> применится к следующему заказу."
             if lang == "ru"
@@ -991,7 +1019,7 @@ async def cb_menu_ref(call: CallbackQuery, state: FSMContext):
     cur = await db.get_setting("currency", "₽")
     bonus = await db.get_setting("ref_bonus", "3.0")
     me = await bot.get_me()
-    link = f"https://t.me{me.username}?start={user['user_id']}"
+    link = f"https://t.me/{me.username}?start={user['user_id']}"
     cnt_row = await db.fetchone("SELECT COUNT(*) as c FROM users WHERE referrer_id=? AND ref_paid=1", (user["user_id"],))
     cnt = cnt_row["c"] if cnt_row else 0
 
@@ -2481,7 +2509,7 @@ def build_child_router(bot_id: int) -> Router:
             await call.message.delete()
         except Exception:
             pass
-        await c_start(call.message, state)
+        await c_start(call.message.model_copy(update={"from_user": call.from_user}), state)
 
     @cr.callback_query(F.data == "c:ords")
     async def c_ords(call: CallbackQuery):
@@ -2650,6 +2678,15 @@ def build_child_router(bot_id: int) -> Router:
 def attach_child_admin_handlers(cr: Router, bot_id: int):
     async def get_cbot():
         return await db.fetchone("SELECT * FROM child_bots WHERE id=?", (bot_id,))
+
+    @cr.callback_query.outer_middleware()
+    async def guard_owner_callbacks(handler, call: CallbackQuery, data: dict):
+        if (call.data or "").startswith(("ca:", "cag:", "car:", "cap:", "cap_")):
+            cb = await get_cbot()
+            if not cb or call.from_user.id != cb["owner_id"]:
+                await call.answer("⛔️ Нет доступа", show_alert=True)
+                return None
+        return await handler(call, data)
 
     @cr.callback_query(F.data == "ca:main")
     async def ca_main(call: CallbackQuery, state: FSMContext):
@@ -3035,7 +3072,7 @@ async def main():
     scheduler.add_job(job_check_supplier, "interval", seconds=20)
     scheduler.start()
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
