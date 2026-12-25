@@ -2441,8 +2441,8 @@ async def cb_adm_backup(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
         return
     await call.answer("Готовлю резервную копию...")
-    if os.path.exists("shop.db"):
-        await bot.send_document(ADMIN_ID, FSInputFile("shop.db"), caption=f"💾 Резервная копия базы {BOT_TITLE}")
+    if os.path.exists(db.path):
+        await bot.send_document(ADMIN_ID, FSInputFile(db.path), caption=f"💾 Резервная копия базы {BOT_TITLE}")
 def build_child_router(bot_id: int) -> Router:
     cr = Router()
 
@@ -3017,8 +3017,8 @@ async def job_daily_report():
     txt = f"📑 <b>Итоги дня {BOT_TITLE} ({today})</b>\n<blockquote>👤 Новых пользователей: <b>+{u_day}</b>\n✅ Выполнено заказов: <b>{o_day['c']}</b>\n💰 Выручка за сутки: <b>{round(o_day['s'], 2)} {cur}</b></blockquote>"
     try:
         await bot.send_message(ADMIN_ID, txt, parse_mode=ParseMode.HTML)
-        if os.path.exists("shop.db"):
-            await bot.send_document(ADMIN_ID, FSInputFile("shop.db"), caption="💾 Авто-бэкап базы данных")
+        if os.path.exists(db.path):
+            await bot.send_document(ADMIN_ID, FSInputFile(db.path), caption="💾 Авто-бэкап базы данных")
     except Exception:
         pass
 

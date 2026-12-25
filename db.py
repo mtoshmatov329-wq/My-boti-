@@ -1,8 +1,10 @@
 import aiosqlite
+import os
 import random
 from datetime import datetime
 
-DB_PATH = "shop.db"
+# На Railway база лежит на постоянном диске, иначе рядом с кодом.
+DB_PATH = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ""), "shop.db")
 
 DEFAULT_BUTTONS = [
     ("games", "main", 1, 1, "🎮 Игры", "🎮 Бозиҳо", "primary", "", 1),
