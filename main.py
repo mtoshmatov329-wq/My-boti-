@@ -24,7 +24,14 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import donatix
 from db import db
 
-BOT_TOKEN = "8663553469:AAEXAn7MhUBE2z1ohVqmMMBzopqL8f--PRs"
+# Токен лежит в файле bot_token.txt рядом с кодом (не загружайте его в GitHub).
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+_token_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_token.txt")
+if not BOT_TOKEN and os.path.exists(_token_file):
+    with open(_token_file, encoding="utf-8-sig") as f:
+        BOT_TOKEN = f.read().strip()
+if not BOT_TOKEN:
+    raise SystemExit("Нет токена: создайте файл bot_token.txt и впишите в него токен из @BotFather")
 ADMIN_ID = 9199278915
 BOT_TITLE = "FOTEHX"
 
@@ -556,7 +563,12 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
         await message.answer(t(lang, "banned_id"))
         return
 
-    await state.update_data(player_id=val, qty=1)
+    player_name, not_found = await donatix.lookup_player(data["prod_id"], val)
+    if not_found:
+        await message.answer("❌ Игрок с таким ID не найден. Проверьте ID и отправьте ещё раз:" if lang == "ru" else "❌ Бозингар бо ин ID ёфт нашуд. ID-ро санҷед ва аз нав фиристед:")
+        return
+
+    await state.update_data(player_id=val, qty=1, player_name=player_name)
     await state.set_state(None)
     await render_order_confirm(message, state, user)
 
@@ -576,6 +588,9 @@ async def render_order_confirm(target: Message | CallbackQuery, state: FSMContex
     reg_str = f" ({data['reg_name']})" if data.get("reg_name") else ""
     txt = t(lang, "check_order", game=data["game_name"], reg=reg_str, prod=data["prod_name"], pid=data["player_id"], qty=qty, total=total, cur=cur)
     back_to = f"reg:{data['game_id']}:{data['reg_id']}" if data.get("reg_id") else f"game:{data['game_id']}"
+    if data.get("player_name"):
+        label = "Имя в игре" if lang == "ru" else "Ном дар бозӣ"
+        txt += f"\n👤 {label}: <b>{html.escape(data['player_name'])}</b>"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -1247,8 +1262,20 @@ async def cmd_dx(message: Message):
         lines.append(f"\nБаланс Donatix: {data.get('balance')} USD" if data.get("ok") else f"\nDonatix: {data.get('error')}")
     else:
         lines.append("\nКлюч Donatix не найден (файл donatix_key.txt).")
-    lines.append("\n/dxfind алмазы — найти ID\n/dxset 1 topup-xxxx — привязать\n/dxset 9 tg-stars 50 — для Stars\n/dxset 1 off — вернуть ручную выдачу")
+    lines.append("\n/dxauto — привязать автоматически\n/dxfind алмазы — найти ID\n/dxset 1 topup-xxxx — привязать\n/dxset 9 tg-stars 50 — для Stars\n/dxset 1 off — вернуть ручную выдачу")
     text = "\n".join(lines)
+    for i in range(0, len(text), 4000):
+        await message.answer(text[i:i + 4000])
+
+@router.message(Command("dxauto"), F.from_user.id == ADMIN_ID)
+async def cmd_dxauto(message: Message):
+    if not donatix.get_key():
+        await message.answer("Ключ Donatix не найден (файл donatix_key.txt).")
+        return
+    done, skipped = await donatix.auto_map()
+    text = "✅ Привязано:\n" + ("\n".join(done) or "ничего нового")
+    if skipped:
+        text += "\n\nОстались ручными (привяжите через /dxset):\n" + "\n".join(skipped)
     for i in range(0, len(text), 4000):
         await message.answer(text[i:i + 4000])
 
@@ -2559,6 +2586,12 @@ def build_child_router(bot_id: int) -> Router:
         if data["c_id_type"] == "digits" and not val.isdigit():
             await message.answer("❌ Игровой ID должен состоять только из цифр. Попробуйте ещё раз:")
             return
+        player_name, not_found = await donatix.lookup_player(data["c_prod_id"], val)
+        if not_found:
+            await message.answer("❌ Игрок с таким ID не найден. Проверьте ID и отправьте ещё раз:")
+            return
+        if player_name:
+            await message.answer(f"👤 Имя в игре: <b>{html.escape(player_name)}</b>\nЕсли это не вы, не переводите деньги и начните заново: /start", parse_mode=ParseMode.HTML)
         cb = await get_cbot()
         cur = await db.get_setting("currency", "₽")
         await state.update_data(c_pid=val)

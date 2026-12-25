@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import uuid
 
 import aiohttp
@@ -77,6 +78,96 @@ async def build_body(order: dict, mapping: dict):
     if mapping["quantity"]:  # Stars и т.п.: один заказ на всё количество
         return [{**body, "quantity": mapping["quantity"] * qty}], ""
     return [body] * qty, ""  # пакеты: отдельный заказ на каждую штуку
+
+
+_check_cache: dict[str, str] = {}
+# (код игры, слово в названии региона) -> категория Donatix для проверки ника
+CATEGORIES = {
+    ("ff", "СНГ"): "free_fire_cis",
+    ("ff", "Индонез"): "free_fire_id",
+    ("ff", "Бразил"): "free_fire_br",
+    ("pubg", ""): "pubg_mobile_auto",
+    ("mlbb", ""): "mobile_legends_global",
+}
+
+
+async def _shop_product(product_id: int):
+    return await db.fetchone(
+        """SELECT p.name_ru, g.code, COALESCE(r.name_ru, '') AS region FROM products p
+        JOIN games g ON g.id = p.game_id LEFT JOIN regions r ON r.id = p.region_id WHERE p.id=?""",
+        (product_id,),
+    )
+
+
+def _category(shop: dict) -> str:
+    for (code, word), category in CATEGORIES.items():
+        if shop["code"] == code and word in shop["region"]:
+            return category
+    return ""
+
+
+async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool]:
+    """Ник игрока по ID. Возвращает (ник или "", точно ли такого игрока нет).
+    Ошибки и отсутствие ключа не мешают продаже."""
+    values = player_id.split()
+    if not get_key() or not values or values[0].startswith("@"):
+        return "", False
+    mapping = await get_mapping(product_id)
+    dx_id = mapping["dx_id"] if mapping else ""
+    if not dx_id:
+        shop = await _shop_product(product_id)
+        category = _category(shop) if shop else ""
+        if not category:
+            return "", False
+        if category not in _check_cache:
+            _, data = await api("GET", "/products", params={"category_id": category, "limit": 1})
+            if not data.get("items"):
+                return "", False
+            _check_cache[category] = data["items"][0]["product_id"]
+        dx_id = _check_cache[category]
+    fields = {"player_id": values[0]}
+    if len(values) > 1:
+        fields["server_id"] = values[1]
+    _, data = await api("POST", "/accounts/check", json={"product_id": dx_id, "fields": fields})
+    if not data.get("ok") or not data.get("supported"):
+        return "", False
+    if data.get("valid"):
+        return str(data.get("player_name") or ""), False
+    # Отклоняем ID только если регион известен точно (товар привязан вручную или /dxauto).
+    return "", bool(mapping)
+
+
+async def auto_map() -> tuple[list[str], list[str]]:
+    """Привязывает Free Fire, UC и Stars по точному количеству. Уже привязанное не трогает."""
+    done, skipped = [], []
+    catalog: dict[str, list] = {}
+    for p in await db.fetchall("SELECT id FROM products ORDER BY id"):
+        if await get_mapping(p["id"]):
+            continue
+        shop = await _shop_product(p["id"])
+        if not shop:
+            continue
+        label = f"{p['id']} — {shop['name_ru']} {shop['region']}".strip()
+        numbers = re.search(r"(\d+)(?:\s*\+\s*(\d+))?", shop["name_ru"])
+        total = sum(int(n) for n in numbers.groups() if n) if numbers else 0
+        dx_id, quantity, found = "", 0, ""
+        if shop["code"] == "tg_stars" and total >= 50:
+            dx_id, quantity, found = "tg-stars", total, f"{total} Stars"
+        elif shop["code"] in ("ff", "pubg") and total:
+            category = _category(shop)
+            if category and category not in catalog:
+                _, data = await api("GET", "/products", params={"category_id": category, "limit": 500})
+                catalog[category] = data.get("items") or []
+            want = f"{total} {'Diamonds' if shop['code'] == 'ff' else 'UC'}"
+            for item in catalog.get(category, []):
+                if item["name"] == want:
+                    dx_id, found = item["product_id"], f"{want}, {item['price_usd']} USD"
+        if not dx_id:
+            skipped.append(label)
+            continue
+        await db.execute("INSERT INTO dx_map (product_id, dx_id, quantity) VALUES (?, ?, ?)", (p["id"], dx_id, quantity))
+        done.append(f"{label} → {found}")
+    return done, skipped
 
 
 def _apply(unit: dict, status: int, data: dict):
