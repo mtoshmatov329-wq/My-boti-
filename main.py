@@ -87,6 +87,8 @@ class AdminStates(StatesGroup):
     edit_sec_text_tj = State()
     add_game_ru = State()
     add_game_tj = State()
+    add_region_ru = State()
+    add_region_tj = State()
     add_prod_ru = State()
     add_prod_tj = State()
     add_prod_price = State()
@@ -672,13 +674,11 @@ async def msg_enter_player_id(message: Message, state: FSMContext):
     await render_order_confirm(message, state, user)
 
 def wrong_region_text(selected: str, actual: str, lang: str) -> str:
-    """actual — слово из donatix.FF_REGIONS."""
-    name = {"СНГ": "СНГ", "Индонез": "Индонезия", "Бразил": "Бразилия"}[actual]
     if lang == "tj":
         chosen = f" дар минтақаи {selected}" if selected else " дар минтақаи интихобшуда"
-        return f"❌ Ин ID{chosen} нест. Ин аккаунти минтақаи {name} аст. Минтақаи дурустро интихоб кунед ё ID-и дигар фиристед."
+        return f"❌ Ин ID{chosen} нест. Ин аккаунти минтақаи {actual} аст. Минтақаи дурустро интихоб кунед ё ID-и дигар фиристед."
     chosen = f" в регионе {selected}" if selected else " в выбранном регионе"
-    return f"❌ Этот ID не{chosen}. Это аккаунт региона {name}. Выберите правильный регион или отправьте другой ID."
+    return f"❌ Этот ID не{chosen}. Это аккаунт региона {actual}. Выберите правильный регион или отправьте другой ID."
 
 async def calc_order_total(user: dict, data: dict) -> float:
     base = float(data["unit_price"]) * int(data["qty"])
@@ -2144,6 +2144,8 @@ async def cb_adm_game_detail(call: CallbackQuery):
         for p in prods:
             rows.append([mk_btn(text=f"💎 {p['name_ru']} — {p['price']}", callback_data=f"admp:{p['id']}")])
         rows.append([mk_btn(text="➕ Добавить товар", callback_data=f"admp_add:{gid}:0", style="success")])
+    if g["category"] != "tg":
+        rows.append([mk_btn(text="🌍 Добавить регион", callback_data=f"admg_reg:{gid}", style="success")])
     rows.append([mk_btn(text=st_txt, callback_data=f"admg_tog:{gid}")])
     rows.append([mk_btn(text="⬅️ Назад", callback_data="adm:games")])
     await show_screen(call, f"🎮 <b>Управление: {g['name_ru']}</b>", InlineKeyboardMarkup(inline_keyboard=rows))
@@ -2155,8 +2157,75 @@ async def cb_adm_reg_prods(call: CallbackQuery):
     prods = await db.fetchall("SELECT * FROM products WHERE game_id=? AND region_id=?", (gid, rid))
     rows = [[mk_btn(text=f"💎 {p['name_ru']} — {p['price']}", callback_data=f"admp:{p['id']}")] for p in prods]
     rows.append([mk_btn(text="➕ Добавить товар в регион", callback_data=f"admp_add:{gid}:{rid}", style="success")])
+    reg = await db.fetchone("SELECT * FROM regions WHERE id=?", (rid,))
+    if reg:
+        toggle = "🔴 Выключить регион" if reg["is_active"] else "🟢 Включить регион"
+        rows.append([mk_btn(text=toggle, callback_data=f"admg_rtog:{gid}:{rid}")])
     rows.append([mk_btn(text="⬅️ Назад", callback_data=f"admg:{gid}")])
     await show_screen(call, "🌍 <b>Товары региона:</b>", InlineKeyboardMarkup(inline_keyboard=rows))
+
+@router.callback_query(F.data.startswith("admg_reg:"))
+async def cb_adm_region_add(call: CallbackQuery, state: FSMContext):
+    gid = int(call.data.split(":")[1])
+    await state.update_data(add_gid=gid)
+    await state.set_state(AdminStates.add_region_ru)
+    await show_screen(call, "🌍 Введите название региона на <b>русском</b> (можно с флагом):", back_kb(f"admg:{gid}"))
+
+@router.message(AdminStates.add_region_ru)
+async def msg_adm_region_ru(message: Message, state: FSMContext):
+    name = (message.text or "").strip()
+    if not name or set(name) & set("<>&"):
+        await message.answer("❌ Введите название без символов < > &")
+        return
+    await state.update_data(r_ru=name)
+    await state.set_state(AdminStates.add_region_tj)
+    await message.answer("🌍 Теперь название региона на <b>таджикском</b>:", parse_mode=ParseMode.HTML)
+
+@router.message(AdminStates.add_region_tj)
+async def msg_adm_region_tj(message: Message, state: FSMContext):
+    name = (message.text or "").strip()
+    if not name or set(name) & set("<>&"):
+        await message.answer("❌ Введите название без символов < > &")
+        return
+    data = await state.get_data()
+    gid = data["add_gid"]
+    await state.clear()
+    rid = await db.execute(
+        "INSERT INTO regions (game_id, name_ru, name_tj, is_active) VALUES (?, ?, ?, 1)", (gid, data["r_ru"], name)
+    )
+    text = "✅ Регион добавлен!"
+    game = await db.fetchone("SELECT * FROM games WHERE id=?", (gid,))
+    if not game["has_regions"]:
+        # Без этого старые товары игры пропали бы из списка.
+        await db.execute("UPDATE products SET region_id=? WHERE game_id=? AND region_id=0", (rid, gid))
+        await db.execute("UPDATE games SET has_regions=1 WHERE id=?", (gid,))
+        text += " Прежние товары игры перенесены в него."
+    choices = await donatix.region_choices(gid)
+    rows = [[mk_btn(text=title, callback_data=f"admg_rcat:{rid}:{cat}", style="primary")] for cat, title in choices]
+    if choices:
+        text += "\n\nКакой это регион в Donatix? От этого зависят авто-выдача и проверка ID. Если нужного нет, нажмите «Назад»: регион будет ручным."
+    else:
+        text += "\n\n✋ Подходящих категорий Donatix не найдено (или не введён ключ): товары этого региона выдаются вручную."
+    rows.append([mk_btn(text="⬅️ Назад", callback_data=f"admg:{gid}")])
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+@router.callback_query(F.data.startswith("admg_rcat:"))
+async def cb_adm_region_category(call: CallbackQuery):
+    _, rid, category = call.data.split(":", 2)
+    reg = await db.fetchone("SELECT * FROM regions WHERE id=?", (int(rid),))
+    if not reg:
+        return
+    await db.execute("INSERT OR REPLACE INTO dx_region (region_id, category_id) VALUES (?, ?)", (reg["id"], category))
+    await call.answer("⏳ Привязываю...")
+    for p in await db.fetchall("SELECT id FROM products WHERE region_id=?", (reg["id"],)):
+        await donatix.auto_map(only=p["id"])
+    await show_screen(call, "✅ Регион связан с Donatix. Новые товары в нём будут авто, если совпадут количество и валюта.", back_kb(f"admg:{reg['game_id']}"))
+
+@router.callback_query(F.data.startswith("admg_rtog:"))
+async def cb_adm_region_toggle(call: CallbackQuery):
+    _, gid, rid = call.data.split(":")
+    await db.execute("UPDATE regions SET is_active = 1 - is_active WHERE id=?", (int(rid),))
+    await cb_adm_reg_prods(call.model_copy(update={"data": f"admr:{gid}:{rid}"}))
 
 @router.callback_query(F.data.startswith("admg_tog:"))
 async def cb_admg_tog(call: CallbackQuery):

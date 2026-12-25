@@ -47,6 +47,8 @@ async def init_tables():
         dx_order_id TEXT DEFAULT '', status TEXT, error TEXT DEFAULT '', delivery TEXT DEFAULT '',
         PRIMARY KEY (order_id, unit_no))"""
     )
+    # Категория Donatix для регионов, добавленных из админки
+    await db.execute("CREATE TABLE IF NOT EXISTS dx_region (region_id INTEGER PRIMARY KEY, category_id TEXT)")
 
 
 async def get_mapping(product_id: int):
@@ -107,25 +109,27 @@ CATEGORIES = {
 
 async def _shop_product(product_id: int):
     return await db.fetchone(
-        """SELECT p.name_ru, g.code, g.name_ru AS game, COALESCE(r.name_ru, '') AS region FROM products p
-        JOIN games g ON g.id = p.game_id LEFT JOIN regions r ON r.id = p.region_id WHERE p.id=?""",
+        """SELECT p.name_ru, p.game_id, g.code, g.name_ru AS game, COALESCE(r.name_ru, '') AS region,
+        COALESCE(d.category_id, '') AS category FROM products p JOIN games g ON g.id = p.game_id
+        LEFT JOIN regions r ON r.id = p.region_id LEFT JOIN dx_region d ON d.region_id = r.id WHERE p.id=?""",
         (product_id,),
     )
 
 
 def _category(shop: dict) -> str:
+    if shop.get("category"):
+        return shop["category"]
     for (code, word), category in CATEGORIES.items():
-        if shop["code"] == code and word in shop["region"]:
+        # Пустое слово — это игра без регионов.
+        if shop["code"] == code and (word in shop["region"] if word else not shop["region"]):
             return category
     return ""
 
 
-# Регионы Free Fire: (слово в названии региона, категория Donatix, коды региона в ответе проверки)
-FF_REGIONS = (
-    ("СНГ", "free_fire_cis", {"CIS", "RU"}),
-    ("Индонез", "free_fire_id", {"ID"}),
-    ("Бразил", "free_fire_br", {"BR"}),
-)
+# Коды региона в ответе проверки для категорий Free Fire
+REGION_CODES = {"free_fire_cis": {"CIS", "RU"}, "free_fire_id": {"ID"}, "free_fire_br": {"BR"}}
+# Начало category_id у Donatix для игр из стандартного набора
+CATEGORY_PREFIXES = {"ff": "free_fire", "pubg": "pubg", "mlbb": "mobile_legends", "so2": "vd_67"}
 NOT_FOUND_CODES = {"player_not_found", "account_not_found"}
 
 
@@ -175,20 +179,44 @@ async def lookup_player(product_id: int, player_id: str) -> tuple[str, bool, str
         return "", False, ""
     found, name, region = await _check_account(dx_id, values)
 
-    selected = None
-    if shop and shop["code"] == "ff":
-        selected = next((r for r in FF_REGIONS if r[0] in shop["region"]), None)
-    if selected:
-        if found:
-            other = next((r[0] for r in FF_REGIONS if region in r[2]), "")
-            if other and other != selected[0]:
-                return "", False, other
-        elif found is False:
-            for word, category, _codes in FF_REGIONS:
-                other_id = await _check_product(category) if word != selected[0] else ""
+    own = _category(shop) if shop and shop["region"] else ""
+    if own and found is not None:
+        for other_name, category in await _region_categories(shop):
+            if category == own:
+                continue
+            if found and region in REGION_CODES.get(category, ()):
+                return "", False, other_name
+            if found is False:
+                other_id = await _check_product(category)
                 if other_id and (await _check_account(other_id, values))[0]:
-                    return "", False, word
+                    return "", False, other_name
     return name, found is False, ""
+
+
+async def _region_categories(shop: dict) -> list[tuple[str, str]]:
+    """(название, категория Donatix) всех регионов игры, для которых категория известна."""
+    rows = await db.fetchall(
+        """SELECT r.name_ru, COALESCE(d.category_id, '') AS category FROM regions r
+        LEFT JOIN dx_region d ON d.region_id = r.id WHERE r.game_id=?""",
+        (shop["game_id"],),
+    )
+    found = [(r["name_ru"], _category({**shop, "region": r["name_ru"], "category": r["category"]})) for r in rows]
+    return [(name, category) for name, category in found if category]
+
+
+async def region_choices(game_id: int) -> list[tuple[str, str]]:
+    """(category_id, название) категорий Donatix, подходящих игре, — для нового региона."""
+    game = await db.fetchone("SELECT * FROM games WHERE id=?", (game_id,))
+    if not game or not get_key():
+        return []
+    _, data = await api("GET", "/categories")
+    wanted, prefix = _norm(game["name_ru"]), CATEGORY_PREFIXES.get(game["code"])
+    return [
+        (c["category_id"], c["name"])
+        for c in data.get("items") or []
+        if c.get("kind") == "topup"
+        and (_norm(c["name"].partition(" (")[0]) == wanted or (prefix and c["category_id"].startswith(prefix)))
+    ]
 
 
 # Слова из названий товаров, означающие одно и то же
